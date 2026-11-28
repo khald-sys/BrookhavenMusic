@@ -1,28 +1,41 @@
--- BrookhavenMusic: place this Script in ServerScriptService.
--- This server owns the track allowlist, validates Game Pass ownership, and rate-limits requests.
+-- BrookhavenMusic server script. Install as a Script in ServerScriptService.
+-- The server owns Game Pass verification, track allowlisting, playback, persistence and request validation.
 
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local MarketplaceService = game:GetService("MarketplaceService")
+local DataStoreService = game:GetService("DataStoreService")
+local TweenService = game:GetService("TweenService")
 
--- SETUP: Replace 0 with your published Game Pass ID. Access is denied until configured.
-local GAME_PASS_ID = 9066988
-local REQUEST_COOLDOWN = 0.20
-local OWNERSHIP_CACHE_SECONDS = 60
+-- Configure this only after confirming the pass belongs to THIS experience.
+-- 0 deliberately denies access; the previously supplied 9066988 was said not to be for this experience.
+local GAME_PASS_ID = 0
+local REQUEST_COOLDOWN = 0.08
+local VOLUME_COOLDOWN = 0.06
+local OWNERSHIP_CACHE_SECONDS = 45
+local LOAD_TIMEOUT_SECONDS = 20
+local MAX_AUDIBLE_DISTANCE = 70
+local PROFILE_STORE_NAME = "BrookhavenMusic_v2"
 
--- SETUP: Replace soundId = 0 with real Roblox audio asset IDs you own or are permitted to use.
--- Replace the example titles with your playlist. Rows with IDs <= 0 are omitted, so configure at least one track.
+-- Add only real Roblox audio assets that this experience is permitted to use.
+-- Zero IDs are ignored; no sample/fake audio IDs are supplied.
 local TRACKS = {
-    { key = "track1", title = "Add your first song in the server script", soundId = 0 },
-    { key = "track2", title = "Add another song in the server script", soundId = 0 },
+    { key = "track1", title = "Configure a track in the server script", soundId = 0 },
 }
+
+local profileStore = DataStoreService:GetDataStore(PROFILE_STORE_NAME)
+local profiles, states, passCache, lastRequest = {}, {}, {}, {}
+
+local function finiteNumber(value)
+    return typeof(value) == "number" and value == value and value > -math.huge and value < math.huge
+end
 
 local function getConfiguredTracks()
     local result, seen = {}, {}
     for _, track in ipairs(TRACKS) do
         if typeof(track.key) == "string" and #track.key > 0 and #track.key <= 40
             and typeof(track.title) == "string" and #track.title > 0 and #track.title <= 80
-            and typeof(track.soundId) == "number" and track.soundId > 0 and track.soundId % 1 == 0
+            and finiteNumber(track.soundId) and track.soundId > 0 and track.soundId % 1 == 0
             and not seen[track.key] then
             seen[track.key] = true
             table.insert(result, { key = track.key, title = track.title, soundId = track.soundId })
@@ -35,149 +48,485 @@ local catalogue = getConfiguredTracks()
 local tracksByKey = {}
 for _, track in ipairs(catalogue) do tracksByKey[track.key] = track end
 
-local folder = ReplicatedStorage:FindFirstChild("BrookhavenMusicRemotes")
-if folder and not folder:IsA("Folder") then
+local remotes = ReplicatedStorage:FindFirstChild("BrookhavenMusicRemotes")
+if remotes and not remotes:IsA("Folder") then
     error("BrookhavenMusicRemotes exists but is not a Folder; rename/remove it before starting the server.")
 end
-if not folder then
-    folder = Instance.new("Folder")
-    folder.Name = "BrookhavenMusicRemotes"
-    folder.Parent = ReplicatedStorage
+if not remotes then
+    remotes = Instance.new("Folder")
+    remotes.Name = "BrookhavenMusicRemotes"
+    remotes.Parent = ReplicatedStorage
 end
 local function getRemote(name)
-    local remote = folder:FindFirstChild(name)
+    local remote = remotes:FindFirstChild(name)
     if remote and not remote:IsA("RemoteEvent") then
         error("BrookhavenMusicRemotes." .. name .. " must be a RemoteEvent.")
     end
     if not remote then
         remote = Instance.new("RemoteEvent")
         remote.Name = name
-        remote.Parent = folder
+        remote.Parent = remotes
     end
     return remote
 end
 local requestRemote = getRemote("Request")
 local stateRemote = getRemote("State")
 
-local states = {}
-local lastRequest = {}
-local passCache = {}
-
-local function ownsPass(player)
-    if typeof(GAME_PASS_ID) ~= "number" or GAME_PASS_ID <= 0 or GAME_PASS_ID % 1 ~= 0 then
-        return false, "Game Pass is not configured by the experience owner."
-    end
-    local cached = passCache[player.UserId]
-    if cached and os.clock() - cached.checkedAt < OWNERSHIP_CACHE_SECONDS then
-        return cached.owns, cached.owns and nil or "A Game Pass is required to use the music player."
-    end
-    local ok, owns = pcall(MarketplaceService.UserOwnsGamePassAsync, MarketplaceService, player.UserId, GAME_PASS_ID)
-    if not ok then
-        warn("BrookhavenMusic: Game Pass ownership check failed for " .. player.Name .. ": " .. tostring(owns))
-        return false, "Could not verify Game Pass ownership. Please try again."
-    end
-    passCache[player.UserId] = { owns = owns == true, checkedAt = os.clock() }
-    return owns == true, owns and nil or "A Game Pass is required to use the music player."
+local function sanitizeLayout(value)
+    if typeof(value) ~= "table" then return nil end
+    local x, y, width, height = value.x, value.y, value.width, value.height
+    if not (finiteNumber(x) and finiteNumber(y) and finiteNumber(width) and finiteNumber(height)) then return nil end
+    if x < 0 or x > 1 or y < 0 or y > 1 or width < 0.3 or width > 0.98 or height < 0.3 or height > 0.98 then return nil end
+    return { x = x, y = y, width = width, height = height }
 end
 
-local function trackForState(state)
-    if state.currentKey then return tracksByKey[state.currentKey] end
-    return nil
+local function profileFor(player)
+    local profile = profiles[player.UserId]
+    if not profile then
+        profile = { ready = false, dirty = false, saving = false, lastTrackKey = nil, layout = nil, saveQueued = false }
+        profiles[player.UserId] = profile
+    end
+    return profile
 end
-local function sendState(player)
+
+local function persistProfile(player)
+    local profile = profiles[player.UserId]
+    if not profile or not profile.ready or not profile.dirty or profile.saving then return end
+    profile.saving = true
+    local payload = { lastTrackKey = profile.lastTrackKey, layout = profile.layout }
+    local ok, err = pcall(function()
+        profileStore:SetAsync("u_" .. player.UserId, payload)
+    end)
+    profile.saving = false
+    if ok then
+        profile.dirty = false
+    else
+        warn("BrookhavenMusic: unable to save profile for " .. player.Name .. ": " .. tostring(err))
+    end
+end
+
+local function queueSave(player, immediate)
+    local profile = profiles[player.UserId]
+    if not profile then return end
+    profile.dirty = true
+    if immediate then
+        task.spawn(persistProfile, player)
+    elseif not profile.saveQueued then
+        profile.saveQueued = true
+        task.delay(3, function()
+            local current = profiles[player.UserId]
+            if current then current.saveQueued = false end
+            if player.Parent == Players then persistProfile(player) end
+        end)
+    end
+end
+
+local function loadProfile(player)
+    local profile = profileFor(player)
+    local ok, saved = pcall(function()
+        return profileStore:GetAsync("u_" .. player.UserId)
+    end)
+    if ok and typeof(saved) == "table" then
+        if typeof(saved.lastTrackKey) == "string" and tracksByKey[saved.lastTrackKey] then
+            profile.lastTrackKey = saved.lastTrackKey
+        end
+        profile.layout = sanitizeLayout(saved.layout)
+    elseif not ok then
+        warn("BrookhavenMusic: profile load failed for " .. player.Name .. "; using session defaults.")
+    end
+    profile.ready = true
     local state = states[player.UserId]
-    if not state then return end
-    stateRemote:FireClient(player, "State", {
-        playing = state.playing,
-        paused = state.paused,
-        volume = state.volume,
-        track = trackForState(state),
-    }, catalogue)
+    if state and not state.currentKey then state.currentKey = profile.lastTrackKey end
 end
-local function denied(player, reason)
-    stateRemote:FireClient(player, "Denied", reason)
-end
+
 local function getState(player)
     local state = states[player.UserId]
     if not state then
-        state = { playing = false, paused = false, currentKey = nil, volume = 0.5 }
+        local profile = profileFor(player)
+        state = {
+            currentKey = profile.lastTrackKey,
+            playing = false,
+            paused = false,
+            status = "stopped",
+            volume = 0.5,
+            muted = false,
+            sound = nil,
+            seat = nil,
+            playbackToken = 0,
+            fadeTween = nil,
+            loadedConnection = nil,
+        }
         states[player.UserId] = state
     end
     return state
 end
-local function changeTrack(state, direction)
-    if #catalogue == 0 then return false end
-    local currentIndex = 0
-    for index, track in ipairs(catalogue) do
-        if track.key == state.currentKey then currentIndex = index break end
+
+local function trackForState(state)
+    return state.currentKey and tracksByKey[state.currentKey] or nil
+end
+local function sendState(player)
+    if player.Parent ~= Players then return end
+    local state = getState(player)
+    local profile = profileFor(player)
+    stateRemote:FireClient(player, "State", {
+        playing = state.playing,
+        paused = state.paused,
+        status = state.status,
+        volume = state.volume,
+        muted = state.muted,
+        track = trackForState(state),
+    }, catalogue, profile.layout)
+end
+local function deny(player, message)
+    if player.Parent == Players then stateRemote:FireClient(player, "Denied", message) end
+end
+
+local function ownsPass(player)
+    if not finiteNumber(GAME_PASS_ID) or GAME_PASS_ID <= 0 or GAME_PASS_ID % 1 ~= 0 then
+        return false, "Game Pass access is not configured for this experience."
     end
-    local nextIndex = currentIndex + direction
-    if nextIndex < 1 then nextIndex = #catalogue end
-    if nextIndex > #catalogue then nextIndex = 1 end
-    state.currentKey = catalogue[nextIndex].key
-    state.playing = true
+    local cached = passCache[player.UserId]
+    if cached and os.clock() - cached.checkedAt < OWNERSHIP_CACHE_SECONDS then
+        if cached.owns then return true end
+        return false, "You need this experience's Game Pass to use the music player."
+    end
+    local ok, owns = pcall(MarketplaceService.UserOwnsGamePassAsync, MarketplaceService, player.UserId, GAME_PASS_ID)
+    if not ok then
+        warn("BrookhavenMusic: ownership verification failed for " .. player.Name .. ": " .. tostring(owns))
+        return false, "Game Pass ownership could not be verified. Please try again."
+    end
+    passCache[player.UserId] = { owns = owns == true, checkedAt = os.clock() }
+    if owns == true then return true end
+    return false, "You do not own the Game Pass required by this experience."
+end
+
+local function findVehicleSeat(player)
+    local character = player.Character
+    local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+    local seat = humanoid and humanoid.SeatPart
+    if seat and (seat:IsA("VehicleSeat") or seat:IsA("Seat")) and seat:IsDescendantOf(workspace) then
+        return seat
+    end
+    return nil
+end
+
+local function disconnectLoaded(state)
+    if state.loadedConnection then
+        state.loadedConnection:Disconnect()
+        state.loadedConnection = nil
+    end
+end
+local function cancelFade(state)
+    if state.fadeTween then
+        state.fadeTween:Cancel()
+        state.fadeTween = nil
+    end
+end
+local function effectiveVolume(state)
+    return state.muted and 0 or state.volume
+end
+local function fadeSound(state, target, duration, onComplete)
+    local sound = state.sound
+    if not sound then if onComplete then onComplete() end return end
+    cancelFade(state)
+    local tween = TweenService:Create(sound, TweenInfo.new(duration, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), { Volume = target })
+    state.fadeTween = tween
+    tween.Completed:Once(function()
+        if state.fadeTween == tween then state.fadeTween = nil end
+        if onComplete then onComplete() end
+    end)
+    tween:Play()
+end
+
+local function destroyPlayback(player, status)
+    local state = states[player.UserId]
+    if not state then return end
+    state.playbackToken += 1
+    disconnectLoaded(state)
+    cancelFade(state)
+    if state.sound then
+        state.sound:Stop()
+        state.sound:Destroy()
+        state.sound = nil
+    end
+    state.seat = nil
+    state.playing = false
     state.paused = false
+    state.status = status or "vehicle"
+    sendState(player)
+end
+
+local function ensurePlayback(player, state)
+    local seat = findVehicleSeat(player)
+    if not seat then return nil, "Sit on your scooter or a vehicle seat to play music." end
+    if state.sound and state.seat == seat and state.sound.Parent == seat then return state.sound end
+    if state.sound then
+        state.playbackToken += 1
+        disconnectLoaded(state)
+        cancelFade(state)
+        state.sound:Stop()
+        state.sound:Destroy()
+    end
+    local sound = Instance.new("Sound")
+    sound.Name = "BrookhavenMusicPlayer_" .. player.UserId
+    sound.Looped = false
+    sound.Volume = 0
+    sound.RollOffMode = Enum.RollOffMode.InverseTapered
+    sound.RollOffMinDistance = 8
+    sound.RollOffMaxDistance = MAX_AUDIBLE_DISTANCE
+    sound.EmitterSize = 5
+    sound.Parent = seat
+    state.sound = sound
+    state.seat = seat
+    sound.Ended:Connect(function()
+        if states[player.UserId] == state and state.sound == sound and state.playing then
+            local current = findVehicleSeat(player)
+            if current then
+                local index = 0
+                for i, track in ipairs(catalogue) do if track.key == state.currentKey then index = i break end end
+                local nextTrack = catalogue[index % #catalogue + 1]
+                if nextTrack then
+                    state.currentKey = nextTrack.key
+                    profileFor(player).lastTrackKey = nextTrack.key
+                    queueSave(player)
+                    local owns = ownsPass(player)
+                    if owns then
+                        local function start() end
+                        -- forward-declared playback function is assigned below
+                        if startTrack then startTrack(player, state, nextTrack.key) end
+                    end
+                end
+            end
+        end
+    end)
+    return sound
+end
+
+startTrack = nil
+
+local function requireProfile(player)
+    local profile = profileFor(player)
+    if not profile.ready then
+        stateRemote:FireClient(player, "LoadingProfile")
+        return false
+    end
     return true
 end
 
+startTrack = function(player, state, key)
+    local track = tracksByKey[key]
+    if not track then return deny(player, "That track is not in the server-approved playlist.") end
+    local sound, reason = ensurePlayback(player, state)
+    if not sound then
+        state.playing = false
+        state.paused = false
+        state.status = "vehicle"
+        sendState(player)
+        return deny(player, reason)
+    end
+    state.playbackToken += 1
+    local token = state.playbackToken
+    disconnectLoaded(state)
+    state.currentKey = key
+    state.playing = true
+    state.paused = false
+    state.status = "loading"
+    profileFor(player).lastTrackKey = key
+    queueSave(player)
+    sendState(player)
+
+    local function loadAndFadeIn()
+        if state.playbackToken ~= token or state.sound ~= sound or not sound.Parent then return end
+        if not sound.IsLoaded then return end
+        disconnectLoaded(state)
+        state.status = "playing"
+        sendState(player)
+        fadeSound(state, effectiveVolume(state), 0.35)
+    end
+    local function beginLoad()
+        if state.playbackToken ~= token or state.sound ~= sound then return end
+        sound.SoundId = "rbxassetid://" .. tostring(track.soundId)
+        sound.TimePosition = 0
+        state.loadedConnection = sound.Loaded:Connect(loadAndFadeIn)
+        sound:Play()
+        if sound.IsLoaded then task.defer(loadAndFadeIn) end
+        task.delay(LOAD_TIMEOUT_SECONDS, function()
+            if state.playbackToken == token and state.sound == sound and state.status == "loading" then
+                disconnectLoaded(state)
+                sound:Stop()
+                state.playing = false
+                state.paused = false
+                state.status = "error"
+                sendState(player)
+            end
+        end)
+    end
+
+    if sound.IsPlaying or sound.Volume > 0 then
+        fadeSound(state, 0, 0.2, beginLoad)
+    else
+        beginLoad()
+    end
+end
+
+local function pauseOrResume(player, state)
+    if state.playing and state.sound then
+        state.playbackToken += 1
+        disconnectLoaded(state)
+        state.sound:Pause()
+        state.playing = false
+        state.paused = true
+        state.status = "paused"
+        sendState(player)
+    elseif state.paused and state.sound then
+        state.playing = true
+        state.paused = false
+        state.status = "playing"
+        state.sound:Resume()
+        fadeSound(state, effectiveVolume(state), 0.25)
+        sendState(player)
+    else
+        local key = state.currentKey or (#catalogue > 0 and catalogue[1].key)
+        if key then startTrack(player, state, key) else deny(player, "No approved tracks are configured by the experience owner.") end
+    end
+end
+
+local function stopPlayback(player, state)
+    state.playbackToken += 1
+    disconnectLoaded(state)
+    state.playing = false
+    state.paused = false
+    state.status = "stopped"
+    sendState(player)
+    if state.sound then
+        fadeSound(state, 0, 0.18, function()
+            if state.sound then
+                state.sound:Stop()
+                state.sound.Volume = effectiveVolume(state)
+            end
+        end)
+    end
+end
+
+local function changeTrack(player, state, direction)
+    if #catalogue == 0 then return deny(player, "No approved tracks are configured by the experience owner.") end
+    local current = 0
+    for i, track in ipairs(catalogue) do if track.key == state.currentKey then current = i break end end
+    local index = ((current - 1 + direction) % #catalogue) + 1
+    startTrack(player, state, catalogue[index].key)
+end
+
+local function setVolume(player, state, value)
+    if not finiteNumber(value) then return end
+    state.volume = math.clamp(value, 0, 1)
+    if state.sound and state.playing then fadeSound(state, effectiveVolume(state), 0.12) end
+    sendState(player)
+end
+
+local function toggleMute(player, state)
+    state.muted = not state.muted
+    if state.sound and state.playing then fadeSound(state, effectiveVolume(state), 0.15) end
+    sendState(player)
+end
+
+local function validAction(action)
+    return action == "Init" or action == "Play" or action == "PlayPause" or action == "Stop"
+        or action == "Next" or action == "Previous" or action == "SetVolume" or action == "Mute"
+        or action == "SaveLayout"
+end
+
 requestRemote.OnServerEvent:Connect(function(player, action, value)
-    if typeof(action) ~= "string" or #action > 20 then return end
+    if typeof(action) ~= "string" or #action > 20 or not validAction(action) then return end
     local now = os.clock()
-    if lastRequest[player.UserId] and now - lastRequest[player.UserId] < REQUEST_COOLDOWN then return end
+    local previous = lastRequest[player.UserId]
+    local cooldown = action == "SetVolume" and VOLUME_COOLDOWN or REQUEST_COOLDOWN
+    if previous and now - previous < cooldown then return end
     lastRequest[player.UserId] = now
 
     local owns, message = ownsPass(player)
-    if not owns then denied(player, message) return end
+    if not owns then deny(player, message) return end
+    if not requireProfile(player) then return end
     local state = getState(player)
 
     if action == "Init" then
+        if not state.currentKey then state.currentKey = profileFor(player).lastTrackKey end
         sendState(player)
     elseif action == "Play" then
         if typeof(value) ~= "string" or #value > 40 or not tracksByKey[value] then return end
-        state.currentKey = value
-        state.playing = true
-        state.paused = false
-        sendState(player)
+        startTrack(player, state, value)
     elseif action == "PlayPause" then
-        if state.playing then
-            state.playing = false
-            state.paused = true
-        elseif state.paused and state.currentKey and tracksByKey[state.currentKey] then
-            state.playing = true
-            state.paused = false
-        elseif not state.currentKey then
-            if #catalogue == 0 then denied(player, "No tracks are configured by the experience owner.") return end
-            state.currentKey = catalogue[1].key
-            state.playing = true
-            state.paused = false
-        else
-            state.playing = true
-            state.paused = false
-        end
-        sendState(player)
-    elseif action == "Pause" then
-        state.playing = false
-        state.paused = state.currentKey ~= nil
-        sendState(player)
+        pauseOrResume(player, state)
     elseif action == "Stop" then
-        state.playing = false
-        state.paused = false
-        sendState(player)
+        stopPlayback(player, state)
     elseif action == "Next" then
-        if changeTrack(state, 1) then sendState(player) end
+        changeTrack(player, state, 1)
     elseif action == "Previous" then
-        if changeTrack(state, -1) then sendState(player) end
+        changeTrack(player, state, -1)
     elseif action == "SetVolume" then
-        if typeof(value) ~= "number" or value ~= value then return end -- reject NaN/non-number payloads
-        state.volume = math.clamp(value, 0, 1)
-        sendState(player)
+        setVolume(player, state, value)
+    elseif action == "Mute" then
+        toggleMute(player, state)
+    elseif action == "SaveLayout" then
+        local layout = sanitizeLayout(value)
+        if not layout then return end
+        profileFor(player).layout = layout
+        queueSave(player)
     end
 end)
 
+local function connectCharacter(player, character)
+    local humanoid = character:WaitForChild("Humanoid", 10)
+    if not humanoid then return end
+    humanoid.Seated:Connect(function(active)
+        if not active then
+            local state = states[player.UserId]
+            if state and state.sound then destroyPlayback(player, "vehicle") end
+        end
+    end)
+end
+
+Players.PlayerAdded:Connect(function(player)
+    profileFor(player)
+    task.spawn(loadProfile, player)
+    player.CharacterAdded:Connect(function(character) connectCharacter(player, character) end)
+    if player.Character then task.spawn(connectCharacter, player, player.Character) end
+end)
+for _, player in ipairs(Players:GetPlayers()) do
+    profileFor(player)
+    task.spawn(loadProfile, player)
+    if player.Character then task.spawn(connectCharacter, player, player.Character) end
+end
+
 Players.PlayerRemoving:Connect(function(player)
+    local state = states[player.UserId]
+    if state then
+        state.playbackToken += 1
+        disconnectLoaded(state)
+        cancelFade(state)
+        if state.sound then state.sound:Stop(); state.sound:Destroy() end
+    end
+    local profile = profiles[player.UserId]
+    if profile and profile.dirty then
+        local payload = { lastTrackKey = profile.lastTrackKey, layout = profile.layout }
+        task.spawn(function()
+            local ok, err = pcall(function() profileStore:SetAsync("u_" .. player.UserId, payload) end)
+            if not ok then warn("BrookhavenMusic: final profile save failed for " .. player.Name .. ": " .. tostring(err)) end
+        end)
+    end
     states[player.UserId] = nil
-    lastRequest[player.UserId] = nil
+    profiles[player.UserId] = nil
     passCache[player.UserId] = nil
+    lastRequest[player.UserId] = nil
 end)
 
-print(string.format("BrookhavenMusic server ready (%d configured tracks).", #catalogue))
+game:BindToClose(function()
+    for _, player in ipairs(Players:GetPlayers()) do
+        local profile = profiles[player.UserId]
+        if profile and profile.dirty then
+            local payload = { lastTrackKey = profile.lastTrackKey, layout = profile.layout }
+            pcall(function() profileStore:SetAsync("u_" .. player.UserId, payload) end)
+        end
+    end
+end)
+
+print(string.format("BrookhavenMusic server ready (%d configured tracks; Game Pass ID %s).", #catalogue, tostring(GAME_PASS_ID)))

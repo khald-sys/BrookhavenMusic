@@ -1,37 +1,48 @@
 # Brookhaven-inspired Roblox Music System
 
-A red-and-black, resizable music window with a draggable floating toggle, playlist, play/pause/stop/next/previous controls, and a volume slider. Playback uses a client-side `Sound` parented to `SoundService`, so it continues while the player rides a scooter or another vehicle and is not tied to character respawns. The server verifies the configured Game Pass and authorizes requests against a server-owned song allowlist.
+A standalone Roblox music player with a red-and-black responsive UI, server-verified Game Pass access, a server-approved playlist, and 3D scooter/vehicle playback that nearby players can hear. It does not include Brookhaven proprietary assets or claim affiliation with that experience.
 
-## Files
+## Files and placement
 
-- `src/client/MusicPlayer.client.lua` — LocalScript and generated UI.
-- `src/server/MusicPlayer.server.lua` — server validation, Game Pass check, and RemoteEvent creation.
+- `src/server/MusicPlayer.server.lua` — **Script** in `ServerScriptService`.
+- `src/client/MusicPlayer.client.lua` — **LocalScript** in `StarterPlayer > StarterPlayerScripts`.
+- The server creates `ReplicatedStorage/BrookhavenMusicRemotes/Request` and `State` automatically. Do not create a second set of remotes.
 
-## Configure before testing
+## Required configuration
 
-1. Publish the Roblox experience and create a Game Pass for it.
-2. In `src/server/MusicPlayer.server.lua`, replace `GAME_PASS_ID = 0` with the numeric ID of your Game Pass. The system intentionally denies access while this remains `0`.
-3. In the same server script, replace the `TRACKS` entries' `soundId = 0` values with numeric Roblox audio asset IDs you are authorized to use. Update each `title` and `key` as desired; keys must be unique. For example, an entry has the form `{ key = "songA", title = "Song A", soundId = 1234567890 }`. That number is an example of the required format, not a supplied playable asset. Do not leave an ID at zero: zero-ID entries are excluded from the playlist.
-4. Confirm the experience has permission to use every audio asset. Roblox audio privacy/experience permissions may prevent playback even when an ID exists.
+1. **Verify and configure your own Game Pass.** In the server script, set `GAME_PASS_ID` to the numeric pass ID created for this same Roblox experience. It is intentionally `0` and denies access by default. ID `9066988` was supplied, then clarified as not being for this experience; it is not used. Do not use a pass unless you have verified its experience association in Creator Dashboard.
+2. **Configure authorized music.** Replace the placeholder `TRACKS` entries with real, numeric Roblox audio asset IDs that your experience is permitted to use, e.g. `{ key = "song_a", title = "Song title", soundId = 1234567890 }`. Do not use invented IDs. Keys must be unique; at least one valid track is needed. Invalid or zero IDs are ignored.
+3. **Publish the experience.** Pass ownership checks and audio permissions must be tested in the published Roblox experience using eligible accounts. Audio privacy/asset permissions can prevent playback even if the ID is valid.
+4. **Enable DataStore access for Studio testing** if you want saved selections and window geometry to persist while testing in Studio: publish the experience and enable **Game Settings > Security > Enable Studio Access to API Services**. In live servers the experience must be allowed to use DataStores. If storage is unavailable, the player remains usable for the session and the script warns in Output.
+5. The built-in vehicle detection accepts a seated Roblox `Seat` or `VehicleSeat`. If your scooter uses a custom seat implementation, adapt `findVehicleSeat` in the server script to match it. To restrict music to a particular vehicle model, add an ancestry/name or attribute check there.
 
-The Game Pass ID and audio IDs are intentionally not invented or bundled. Configure them with IDs belonging to your experience and permitted audio. With no valid tracks configured, the server remains safe but the client has no songs to play.
+## How it works
 
-## Install in Roblox Studio
+- The server verifies Game Pass ownership with `MarketplaceService:UserOwnsGamePassAsync` before accepting **every** client request. A missing/unverifiable pass fails closed, and the UI displays a clear denial message.
+- Only server-configured track keys are accepted. Clients cannot submit arbitrary asset IDs. Volume and saved window layout inputs are type-checked, range-limited, and requests are rate-limited.
+- The server creates one `Sound` per player, parents it to their occupied vehicle seat, and controls playback. Other players can hear it nearby (default maximum distance: 70 studs), subject to Roblox audio permissions. Leaving the seat stops and destroys that playback instance; player departure also cleans it up.
+- Music starts only while seated. A saved selection is restored as the selected song but does not automatically start playing. Next/previous wrap around; playback fades between tracks; loading and failed-load status are reported.
+- Player selection and normalized music-window position/size are saved in a DataStore. UI state and playback state are communicated through the server-created remotes.
 
-1. Open the experience in Studio and enable **View → Explorer**.
-2. Create a **Script** under `ServerScriptService`; paste in `src/server/MusicPlayer.server.lua`.
-3. Create a **LocalScript** under `StarterPlayer → StarterPlayerScripts`; paste in `src/client/MusicPlayer.client.lua`.
-4. Configure the Game Pass and at least one permitted audio asset as described above. No RemoteEvents need to be created manually; the server script creates `ReplicatedStorage/BrookhavenMusicRemotes/Request` and `State` at runtime.
-5. Press **Play** in Studio. Use an account that owns the Game Pass (or test the experience's pass configuration with an eligible account). Click the floating music-note button, choose a track, and test playback, volume, resizing, dragging, and riding a scooter.
-6. Check **View → Output** for `BrookhavenMusic server ready (...)`. The client shows a denial message when the pass is missing or cannot be verified.
+## Controls and responsive UI
 
-## Security and behavior
+- The floating music-note button opens/minimizes the player and can be dragged; it is clamped to the screen.
+- The window header is draggable. Use the bottom-right grip to resize. Window position and size adapt to viewport changes and are saved for the next session.
+- Playlist rows select songs; Previous, Play/Pause, Stop, Next, volume slider, and Mute/Unmute are touch-friendly.
+- The current song and playback status are shown at the top. Closing/minimizing the window does not stop playback.
 
-- The client sends action names and track keys, never an arbitrary asset ID. The server accepts only configured keys and clamps volume to `[0, 1]`.
-- The server checks Game Pass ownership before processing every request, caches successful/negative checks briefly, and applies a per-player request cooldown. A failed Marketplace check fails closed.
-- The client UI is not a security boundary; server configuration and validation are authoritative. Use Roblox's own asset permissions as an additional requirement.
-- This is a standalone music player inspired by a general red/black aesthetic; it does not include Brookhaven's proprietary assets or claim affiliation with the Brookhaven experience.
+## Installation and testing checklist
 
-## Validation notes
+1. Add the Script and LocalScript to the placements above.
+2. Configure a pass belonging to this experience and at least one permitted audio asset. Keep the pass ID at `0` until the association is confirmed.
+3. Publish and enable DataStore API access as appropriate.
+4. Test with an account that owns the configured pass. Verify non-owners see the denial, owners can play while seated, vehicle exit stops sound, and nearby players hear it.
+5. Test on a phone/tablet and desktop: drag the floating button and window, resize the window, use each control, and relaunch to verify saved selection/layout.
+6. Check Studio **View > Output** for DataStore/API, pass verification, or audio load errors. This repository environment does not include Roblox Studio, so in-engine behavior cannot be executed here.
 
-The scripts use standard Roblox Luau APIs and are organized for direct Studio placement. This environment does not provide Roblox Studio/Luau execution, so the code has not been run in Studio; complete the in-Studio test steps above and review Output for runtime or audio-permission issues.
+## Manual configuration still required
+
+- The correct Game Pass ID for this experience. `9066988` is intentionally excluded because it was identified as belonging to another experience.
+- At least one real Roblox audio asset ID with experience permission, plus desired titles/keys.
+- Studio DataStore API access for persistent-setting testing, and a published experience/eligible test accounts for end-to-end pass and audio checks.
+- If the scooter's seat is not a Roblox `Seat`/`VehicleSeat`, custom seat detection in `findVehicleSeat`.
