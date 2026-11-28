@@ -6,7 +6,7 @@ local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local MarketplaceService = game:GetService("MarketplaceService")
 
 -- SETUP: Replace 0 with your published Game Pass ID. Access is denied until configured.
-local GAME_PASS_ID = 0
+local GAME_PASS_ID = 9066988
 local REQUEST_COOLDOWN = 0.20
 local OWNERSHIP_CACHE_SECONDS = 60
 
