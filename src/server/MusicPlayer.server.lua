@@ -8,7 +8,7 @@ local DataStoreService = game:GetService("DataStoreService")
 local TweenService = game:GetService("TweenService")
 
 -- Configure this only after confirming the pass belongs to THIS experience.
--- 0 deliberately denies access; the previously supplied 9066988 was said not to be for this experience.
+-- 0 deliberately denies access; 9066988 was explicitly reported as not belonging to this experience.
 local GAME_PASS_ID = 0
 local REQUEST_COOLDOWN = 0.08
 local VOLUME_COOLDOWN = 0.06
@@ -17,10 +17,18 @@ local LOAD_TIMEOUT_SECONDS = 20
 local MAX_AUDIBLE_DISTANCE = 70
 local PROFILE_STORE_NAME = "BrookhavenMusic_v2"
 
--- Add only real Roblox audio assets that this experience is permitted to use.
--- Zero IDs are ignored; no sample/fake audio IDs are supplied.
+-- User-provided Roblox audio asset IDs. Availability and experience permissions
+-- are confirmed only when Roblox loads the asset in a published session.
 local TRACKS = {
-    { key = "track1", title = "Configure a track in the server script", soundId = 0 },
+    { key = "track1", title = "Track 1", soundId = 88930144644456 },
+    { key = "track2", title = "Track 2", soundId = 139626774800903 },
+    { key = "track3", title = "Track 3", soundId = 131017458771974 },
+    { key = "track4", title = "Track 4", soundId = 72440232513341 },
+    { key = "track5", title = "Track 5", soundId = 130467285446008 },
+    { key = "track6", title = "Track 6", soundId = 137169522509090 },
+    { key = "track7", title = "Track 7", soundId = 7418656788792750615 },
+    { key = "track8", title = "Track 8", soundId = 131158884297647 },
+    { key = "track9", title = "Track 9", soundId = 128048502331483 },
 }
 
 local profileStore = DataStoreService:GetDataStore(PROFILE_STORE_NAME)
@@ -284,17 +292,12 @@ local function ensurePlayback(player, state)
             if current then
                 local index = 0
                 for i, track in ipairs(catalogue) do if track.key == state.currentKey then index = i break end end
-                local nextTrack = catalogue[index % #catalogue + 1]
-                if nextTrack then
+                if #catalogue > 0 then
+                    local nextTrack = catalogue[(index % #catalogue) + 1]
                     state.currentKey = nextTrack.key
                     profileFor(player).lastTrackKey = nextTrack.key
                     queueSave(player)
-                    local owns = ownsPass(player)
-                    if owns then
-                        local function start() end
-                        -- forward-declared playback function is assigned below
-                        if startTrack then startTrack(player, state, nextTrack.key) end
-                    end
+                    if selectTrack then selectTrack(player, state, nextTrack.key) end
                 end
             end
         end
@@ -302,7 +305,7 @@ local function ensurePlayback(player, state)
     return sound
 end
 
-startTrack = nil
+local selectTrack
 
 local function requireProfile(player)
     local profile = profileFor(player)
@@ -313,7 +316,7 @@ local function requireProfile(player)
     return true
 end
 
-startTrack = function(player, state, key)
+selectTrack = function(player, state, key)
     local track = tracksByKey[key]
     if not track then return deny(player, "That track is not in the server-approved playlist.") end
     local sound, reason = ensurePlayback(player, state)
@@ -335,6 +338,17 @@ startTrack = function(player, state, key)
     queueSave(player)
     sendState(player)
 
+    local function reportLoadError()
+        if state.playbackToken ~= token or state.sound ~= sound then return end
+        disconnectLoaded(state)
+        sound:Stop()
+        state.playing = false
+        state.paused = false
+        state.status = "error"
+        sendState(player)
+        stateRemote:FireClient(player, "AudioError", "Track " .. track.title .. " could not be played. The asset may be unavailable or not permitted for this experience.")
+    end
+
     local function loadAndFadeIn()
         if state.playbackToken ~= token or state.sound ~= sound or not sound.Parent then return end
         if not sound.IsLoaded then return end
@@ -343,6 +357,7 @@ startTrack = function(player, state, key)
         sendState(player)
         fadeSound(state, effectiveVolume(state), 0.35)
     end
+
     local function beginLoad()
         if state.playbackToken ~= token or state.sound ~= sound then return end
         sound.SoundId = "rbxassetid://" .. tostring(track.soundId)
@@ -352,12 +367,7 @@ startTrack = function(player, state, key)
         if sound.IsLoaded then task.defer(loadAndFadeIn) end
         task.delay(LOAD_TIMEOUT_SECONDS, function()
             if state.playbackToken == token and state.sound == sound and state.status == "loading" then
-                disconnectLoaded(state)
-                sound:Stop()
-                state.playing = false
-                state.paused = false
-                state.status = "error"
-                sendState(player)
+                reportLoadError()
             end
         end)
     end
@@ -387,7 +397,7 @@ local function pauseOrResume(player, state)
         sendState(player)
     else
         local key = state.currentKey or (#catalogue > 0 and catalogue[1].key)
-        if key then startTrack(player, state, key) else deny(player, "No approved tracks are configured by the experience owner.") end
+        if key then selectTrack(player, state, key) else deny(player, "No approved tracks are configured by the experience owner.") end
     end
 end
 
@@ -412,8 +422,13 @@ local function changeTrack(player, state, direction)
     if #catalogue == 0 then return deny(player, "No approved tracks are configured by the experience owner.") end
     local current = 0
     for i, track in ipairs(catalogue) do if track.key == state.currentKey then current = i break end end
-    local index = ((current - 1 + direction) % #catalogue) + 1
-    startTrack(player, state, catalogue[index].key)
+    local index
+    if current == 0 then
+        index = direction > 0 and 1 or #catalogue
+    else
+        index = ((current - 1 + direction) % #catalogue) + 1
+    end
+    selectTrack(player, state, catalogue[index].key)
 end
 
 local function setVolume(player, state, value)
@@ -453,7 +468,7 @@ requestRemote.OnServerEvent:Connect(function(player, action, value)
         sendState(player)
     elseif action == "Play" then
         if typeof(value) ~= "string" or #value > 40 or not tracksByKey[value] then return end
-        startTrack(player, state, value)
+        selectTrack(player, state, value)
     elseif action == "PlayPause" then
         pauseOrResume(player, state)
     elseif action == "Stop" then
